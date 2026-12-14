@@ -23,6 +23,7 @@ import (
 	"regexp/syntax"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode"
 	"unicode/utf8"
 )
@@ -118,8 +119,9 @@ type Options[K comparable] struct {
 	CaseInsensitive bool
 }
 
-// Lexer is a compiled rule table.
+// Lexer is a rule table, compiled on first use.
 type Lexer[K comparable] struct {
+	build func()
 	opts  Options[K]
 	rules []Rule[K]
 	// byState lists the rules of each state the table names, in order;
@@ -128,11 +130,18 @@ type Lexer[K comparable] struct {
 	star    []*Rule[K]
 }
 
-// New compiles rules; it panics on a bad pattern.
+// New returns a lexer for rules; compilation is deferred until the first
+// Lex call (which panics on a bad pattern).
 func New[K comparable](opts Options[K], rules ...Rule[K]) *Lexer[K] {
-	lx := &Lexer[K]{opts: opts, rules: append([]Rule[K](nil), rules...), byState: map[string][]*Rule[K]{}}
+	lx := &Lexer[K]{opts: opts, rules: append([]Rule[K](nil), rules...)}
+	lx.build = sync.OnceFunc(lx.init)
+	return lx
+}
+
+func (lx *Lexer[K]) init() {
+	lx.byState = map[string][]*Rule[K]{}
 	flags := ""
-	if opts.CaseInsensitive {
+	if lx.opts.CaseInsensitive {
 		flags = "(?i)"
 	}
 	names := []string{"INITIAL"}
@@ -167,7 +176,6 @@ func New[K comparable](opts Options[K], rules ...Rule[K]) *Lexer[K] {
 			}
 		}
 	}
-	return lx
 }
 
 // compile makes a matcher of a pattern.
@@ -178,20 +186,23 @@ func compile(flags, pattern string, literal bool, ahead, notAhead string) (func(
 	if ahead == "" && notAhead == "" && wordEnd.MatchString(pattern) && !escapeEnd.MatchString(pattern) {
 		pattern += `\b`
 	}
-	re := regexp.MustCompile(flags + `^(?:` + jsRegex(pattern) + `)`)
-	first := firstBytes(flags + jsRegex(pattern))
-	match := func(s string) int {
-		if m := re.FindStringIndex(s); m != nil {
-			return m[1]
-		}
-		return -1
-	}
+	js := jsRegex(pattern)
+	first := firstBytes(flags + js)
+	var match func(string) int
 	if ahead != "" {
 		// The pattern is group 1, the lookahead's match after it.
-		re := regexp.MustCompile(flags + `^(` + jsRegex(pattern) + `)(?:` + jsRegex(ahead) + `)`)
+		re := regexp.MustCompile(flags + `^(` + js + `)(?:` + jsRegex(ahead) + `)`)
 		match = func(s string) int {
 			if m := re.FindStringSubmatchIndex(s); m != nil {
 				return m[3]
+			}
+			return -1
+		}
+	} else {
+		re := regexp.MustCompile(flags + `^(?:` + js + `)`)
+		match = func(s string) int {
+			if m := re.FindStringIndex(s); m != nil {
+				return m[1]
 			}
 			return -1
 		}
@@ -329,6 +340,7 @@ func (s *Scanner[K]) Tokens() []Token[K] { return s.out }
 
 // Lex tokenizes src, up to and including a token of kind Options.EOF.
 func (lx *Lexer[K]) Lex(src string) ([]Token[K], error) {
+	lx.build()
 	s := &Scanner[K]{src: src, line: 1, stack: []string{"INITIAL"}}
 	for done := false; ; {
 		if s.pos >= len(src) {
