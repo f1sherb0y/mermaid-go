@@ -3,6 +3,7 @@ package jison
 import (
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -68,5 +69,38 @@ func TestCaseInsensitive(t *testing.T) {
 	lx := New(Options[string]{EOF: "EOF", CaseInsensitive: true}, Lit("", "end", "END"), On("", `\s+`, ""))
 	if got := kinds(t, lx, "END End"); got != "END:END END:End EOF:" {
 		t.Error(got)
+	}
+}
+
+func TestLexerConcurrentFirstUse(t *testing.T) {
+	lx := New(Options[string]{Skip: "", EOF: "EOF"},
+		On("", `\s+`, ""),
+		On("", `[a-z]+`, "W"),
+		On("", `<<EOF>>`, "EOF"),
+	)
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if got := kinds(t, lx, "hello world"); got != "W:hello W:world EOF: EOF:" {
+				t.Errorf("got %q", got)
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func TestLexerLazyPanicRepeats(t *testing.T) {
+	lx := New(Options[string]{Skip: "", EOF: "EOF"}, On("", `[unclosed`, "BAD"))
+	for i := range 2 {
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Fatalf("call %d: expected panic on bad pattern", i+1)
+				}
+			}()
+			_, _ = lx.Lex("x")
+		}()
 	}
 }
